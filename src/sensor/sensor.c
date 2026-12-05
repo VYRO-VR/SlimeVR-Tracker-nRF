@@ -115,7 +115,6 @@ static const sensor_fusion_t *sensor_fusion = &sensor_fusion_none;
 
 static int sensor_imu_id = -1;
 static int sensor_mag_id = -1;
-static int sensor_mag_init_err = 0;
 static const sensor_imu_t *sensor_imu = &sensor_imu_none;
 static const sensor_mag_t *sensor_mag = &sensor_mag_none;
 
@@ -734,7 +733,6 @@ int sensor_init(void)
 			k_msleep(10);
 			err = sensor_mag->init(mag_initial_time, &mag_actual_time);
 		}
-		sensor_mag_init_err = err;
 		mag_interval = mag_actual_time * 1000 - 2; // start attemping magnetometer reads before expected new sample, ask for each sample 2ms earlier
 		mag_manual = true;
 
@@ -1208,7 +1206,7 @@ void sensor_loop(void)
 				timeouts++;
 				if (k_uptime_get() - last_timeout_log >= 1000) // limit log
 				{
-					LOG_WRN("Sensor interrupt timeout (%d), pin: %d, active: %d, pending loops: %d, mag manual: %d, mag init: %d, ok: %d", timeouts, gpio_pin_get_raw(int0.port, int0.pin), sensor_int_active_level, sensor_int_pending_count, mag_manual, sensor_mag_init_err, main_ok);
+					LOG_WRN("Sensor interrupt timeout (%d)", timeouts);
 					last_timeout_log = k_uptime_get();
 					timeouts = 0;
 				}
