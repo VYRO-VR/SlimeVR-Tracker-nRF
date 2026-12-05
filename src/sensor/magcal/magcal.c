@@ -312,7 +312,11 @@ static void clean_points(void)
 {
 	for (int i = 0; i < N; i += CLEANING_INTERVAL)
 		clear_point(i);
-	recalculate_min_distance();
+	// only points that were nearest to a removed point need a new search
+	for (int i = 0; i < N; i++)
+		if (!is_empty(i) && is_empty(nearest[i]))
+			recalculate_point_distance(i);
+	update_average_distance();
 }
 
 /*
