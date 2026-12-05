@@ -113,6 +113,7 @@ LOG_MODULE_REGISTER(magcal, LOG_LEVEL_INF);
 
 static float px[N], py[N], pz[N]; // point cloud, zeroed point is an empty slot
 static float min_dist[N]; // distance to nearest other point
+static uint8_t nearest[N]; // index of nearest other point
 static float trust[N]; // spread weighted by deviation, lowest is replaced first
 static float average_distance;
 
@@ -214,7 +215,7 @@ static float calculate_trust(float spread, float score)
 	return spread / (1.0f + deviation_norm * deviation_norm);
 }
 
-static float get_min_distance(const float m[3], int ignore)
+static float get_min_distance(const float m[3], int ignore, uint8_t *index)
 {
 	float min = 1000;
 	bool found = false;
@@ -227,28 +228,63 @@ static float get_min_distance(const float m[3], int ignore)
 		{
 			min = dist;
 			found = true;
+			if (index)
+				*index = i;
 		}
 	}
 	return min;
 }
 
-static void recalculate_min_distance(void)
+static void update_average_distance(void)
 {
 	float sum = 0;
 	for (int i = 0; i < N; i++)
-	{
-		if (is_empty(i))
-			continue;
-		float m[3] = {px[i], py[i], pz[i]};
-		min_dist[i] = get_min_distance(m, i);
-		sum += min_dist[i];
-	}
+		if (!is_empty(i))
+			sum += min_dist[i];
 	average_distance = sum / N;
+}
+
+static void recalculate_point_distance(int i)
+{
+	float m[3] = {px[i], py[i], pz[i]};
+	nearest[i] = i;
+	min_dist[i] = get_min_distance(m, i, &nearest[i]);
+}
+
+// full recalculation, expensive
+static void recalculate_min_distance(void)
+{
+	for (int i = 0; i < N; i++)
+		if (!is_empty(i))
+			recalculate_point_distance(i);
+	update_average_distance();
+}
+
+// update distances after a single point was set, only points that were nearest to the old point need a full search
+static void update_min_distance(int changed)
+{
+	recalculate_point_distance(changed);
+	for (int i = 0; i < N; i++)
+	{
+		if (i == changed || is_empty(i))
+			continue;
+		if (nearest[i] == changed)
+		{
+			recalculate_point_distance(i);
+			continue;
+		}
+		float dist = dist_sq(px[i], py[i], pz[i], px[changed], py[changed], pz[changed]);
+		if (dist < min_dist[i])
+		{
+			min_dist[i] = dist;
+			nearest[i] = changed;
+		}
+	}
+	update_average_distance();
 }
 
 static void recalculate_trust(void)
 {
-	recalculate_min_distance();
 	for (int i = 0; i < N; i++)
 	{
 		trust[i] = calculate_trust(min_dist[i], point_deviation(i));
@@ -276,6 +312,7 @@ static void clean_points(void)
 {
 	for (int i = 0; i < N; i += CLEANING_INTERVAL)
 		clear_point(i);
+	recalculate_min_distance();
 }
 
 /*
@@ -456,7 +493,7 @@ static void provide_sample(const float m[3], int64_t now, bool mag_disturbed)
 
 	// fill empty slots first, only requiring some spread
 	int empty = first_empty();
-	float distance = get_min_distance(m, -1);
+	float distance = get_min_distance(m, -1, NULL);
 	if (empty != -1)
 	{
 		if (distance < MIN_DISTANCE_FRESH_POINTS)
@@ -464,7 +501,7 @@ static void provide_sample(const float m[3], int64_t now, bool mag_disturbed)
 		px[empty] = m[0];
 		py[empty] = m[1];
 		pz[empty] = m[2];
-		recalculate_min_distance();
+		update_min_distance(empty);
 		if (first_empty() == -1)
 		{
 			run_calibration(now, true);
@@ -480,8 +517,8 @@ static void provide_sample(const float m[3], int64_t now, bool mag_disturbed)
 	{
 		LOG_INF("Unable to replace deviating point, wiping part of point cloud");
 		force_replace_count = 0;
-		clean_points();
 		clear_point(worst);
+		clean_points();
 		return;
 	}
 
@@ -508,6 +545,7 @@ static void provide_sample(const float m[3], int64_t now, bool mag_disturbed)
 	py[worst] = m[1];
 	pz[worst] = m[2];
 	improvements++;
+	update_min_distance(worst);
 	recalculate_trust();
 	run_calibration(now, false);
 }
