@@ -113,7 +113,6 @@ LOG_MODULE_REGISTER(magcal, LOG_LEVEL_INF);
 
 static float px[N], py[N], pz[N]; // point cloud, zeroed point is an empty slot
 static float min_dist[N]; // distance to nearest other point
-static float deviation[N]; // distance from candidate center / candidate radius, 1 is on the surface
 static float trust[N]; // spread weighted by deviation, lowest is replaced first
 static float average_distance;
 
@@ -178,6 +177,13 @@ static float score_sample(const float m[3], const struct magcal_calibration *cal
 	if (!has_calibration(cal))
 		return 0;
 	return sqrtf(dist_sq(m[0], m[1], m[2], cal->bias[0], cal->bias[1], cal->bias[2])) / cal->radius;
+}
+
+// score of a point in the point cloud against the candidate, 1 is on the surface
+static float point_deviation(int i)
+{
+	float m[3] = {px[i], py[i], pz[i]};
+	return score_sample(m, &candidate);
 }
 
 static bool check_hardened(int64_t now)
@@ -245,9 +251,7 @@ static void recalculate_trust(void)
 	recalculate_min_distance();
 	for (int i = 0; i < N; i++)
 	{
-		float m[3] = {px[i], py[i], pz[i]};
-		deviation[i] = score_sample(m, &candidate);
-		trust[i] = calculate_trust(min_dist[i], deviation[i]);
+		trust[i] = calculate_trust(min_dist[i], point_deviation(i));
 	}
 }
 
@@ -285,14 +289,19 @@ static int get_worst_sample(void)
 	int most_isolated = 0;
 	int least_trusted = 0;
 	int most_deviated = 0;
+	float worst_error = error_amount(point_deviation(0));
 	for (int i = 1; i < N; i++)
 	{
 		if (min_dist[i] > min_dist[most_isolated])
 			most_isolated = i;
 		if (trust[i] < trust[least_trusted])
 			least_trusted = i;
-		if (error_amount(deviation[i]) > error_amount(deviation[most_deviated]))
+		float error = error_amount(point_deviation(i));
+		if (error > worst_error)
+		{
+			worst_error = error;
 			most_deviated = i;
+		}
 	}
 
 	if (min_dist[most_isolated] > FORCE_REMOVE_MIN_DISTANCE && min_dist[most_isolated] > average_distance * FORCE_REMOVE_DISTANCE_MULTIPLIER)
@@ -303,9 +312,9 @@ static int get_worst_sample(void)
 		force_replacing = true;
 		return most_isolated;
 	}
-	if (hardened && error_amount(deviation[most_deviated]) > FORCE_REMOVE_DEVIATION)
+	if (hardened && worst_error > FORCE_REMOVE_DEVIATION)
 	{
-		LOG_DBG("Force replacing deviated point %d, score: %.4f", most_deviated, (double)deviation[most_deviated]);
+		LOG_DBG("Force replacing deviated point %d, error: %.4f", most_deviated, (double)worst_error);
 		trust[most_deviated] = 0;
 		force_replace_count++;
 		force_replacing = true;
@@ -487,7 +496,7 @@ static void provide_sample(const float m[3], int64_t now, bool mag_disturbed)
 	if (distance > average_distance * FORCE_REMOVE_DISTANCE_MULTIPLIER && distance > FORCE_REMOVE_MIN_DISTANCE)
 		return;
 	// a forced replacement must not introduce a point that deviates even more
-	if (forced && hardened && error_amount(score) > FORCE_REMOVE_DEVIATION && error_amount(score) > error_amount(deviation[worst]))
+	if (forced && hardened && error_amount(score) > FORCE_REMOVE_DEVIATION && error_amount(score) > error_amount(point_deviation(worst)))
 		return;
 
 	if (!forced && new_trust <= trust[worst])
@@ -576,7 +585,6 @@ void magcal_init(float rate_hz, int64_t now_ms)
 	memset(py, 0, sizeof(py));
 	memset(pz, 0, sizeof(pz));
 	memset(min_dist, 0, sizeof(min_dist));
-	memset(deviation, 0, sizeof(deviation));
 	memset(trust, 0, sizeof(trust));
 	average_distance = 0;
 
