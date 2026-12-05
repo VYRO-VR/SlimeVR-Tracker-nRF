@@ -45,4 +45,9 @@ void sensor_request_calibration(void);
 void sensor_request_calibration_6_side(void);
 void sensor_request_calibration_mag(void);
 
+/* Magnetometer runtime calibration */
+void sensor_calibration_mag_runtime_init(float mag_time); // call after magnetometer is initialized
+void sensor_calibration_mag_runtime_apply_ref(void); // call after fusion is initialized
+void sensor_calibration_mag_runtime_print(void);
+
 #endif

@@ -156,6 +156,7 @@ static void print_sensor(void)
 	printk("Magnetometer matrix:\n");
 	for (int i = 0; i < 3; i++)
 		printk("%.5f %.5f %.5f %.5f\n", (double)retained->magBAinv[0][i], (double)retained->magBAinv[1][i], (double)retained->magBAinv[2][i], (double)retained->magBAinv[3][i]);
+	sensor_calibration_mag_runtime_print();
 #endif
 
 	printk("\nFusion: %s\n", sensor_get_sensor_fusion_name());

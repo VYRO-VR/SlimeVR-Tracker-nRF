@@ -567,6 +567,25 @@ static void sensor_interrupt_handler(const struct device *dev, struct gpio_callb
 
 static struct gpio_callback sensor_cb_data;
 
+#if IMU_INT_EXISTS
+#define SENSOR_INT_PENDING_MAX 2 // limit consecutive loops without waiting, in case interrupt is never deasserted
+
+static int sensor_int_active_level = -1; // level of interrupt pin while asserted
+static int sensor_int_pending_count = 0;
+
+/* The interrupt is edge triggered, if it is still asserted after reading the
+ * sensor then no new edge will be seen. This can happen with latched
+ * interrupts if one source is asserted again while another is still being
+ * cleared, e.g. FIFO threshold along with an external sensor read.
+ */
+static bool sensor_interrupt_pending(void)
+{
+	if (sensor_int_active_level < 0)
+		return false;
+	return gpio_pin_get_raw(int0.port, int0.pin) == sensor_int_active_level;
+}
+#endif
+
 enum sensor_sensor_mode {
 //	SENSOR_SENSOR_MODE_OFF,
 	SENSOR_SENSOR_MODE_LOW_NOISE,
@@ -689,7 +708,7 @@ int sensor_init(void)
 	// setup sensor, set ODR
 	float accel_initial_time = 1.0 / CONFIG_2_SETTINGS_READ(CONFIG_2_SENSOR_ACCEL_ODR);
 	float gyro_initial_time = 1.0 / CONFIG_2_SETTINGS_READ(CONFIG_2_SENSOR_GYRO_ODR);
-	float mag_initial_time = 0.1; // configure with 10Hz ODR
+	float mag_initial_time = 1.0f / CONFIG_SENSOR_MAG_ODR;
 	err = sensor_imu->init(clock_actual_rate, accel_initial_time, gyro_initial_time, &accel_actual_time, &gyro_actual_time);
 	sensor_actual_time = MIN(accel_actual_time, gyro_actual_time);
 #if SENSOR_IMU_SPI_EXISTS
@@ -708,12 +727,21 @@ int sensor_init(void)
 		sensor_imu->ext_setup(SENSOR_EXT_MODE_I2CM_PROXY, NULL, sensor_mag_dev.addr & 0x7F);
 #endif
 		err = sensor_mag->init(mag_initial_time, &mag_actual_time);
+		if (err < 0)
+		{
+			// retry once, magnetometer may still be starting after reset
+			k_msleep(10);
+			err = sensor_mag->init(mag_initial_time, &mag_actual_time);
+		}
 		mag_interval = mag_actual_time * 1000 - 2; // start attemping magnetometer reads before expected new sample, ask for each sample 2ms earlier
 		mag_manual = true;
 
 #if SENSOR_MAG_EXT_EXISTS
 		// try to switch to autonomous mode
-		if (sensor_imu->ext_setup(SENSOR_EXT_MODE_I2CM_AUTONOMOUS, sensor_mag, sensor_mag_dev.addr & 0x7F) == 0) {
+		if (err < 0) {
+			sensor_imu->ext_setup(SENSOR_EXT_MODE_OFF, NULL, 0); // magnetometer is not usable
+		}
+		else if (sensor_imu->ext_setup(SENSOR_EXT_MODE_I2CM_AUTONOMOUS, sensor_mag, sensor_mag_dev.addr & 0x7F) == 0) {
 			// switched to autonomous, no need to handle mag manually
 			mag_manual = false;
 		}
@@ -722,9 +750,18 @@ int sensor_init(void)
 #if SENSOR_MAG_SPI_EXISTS
 		LOG_INF("Requested SPI frequency: %.2fMHz", (double)sensor_mag_spi_dev.config.frequency / 1000000.0);
 #endif
-		LOG_INF("Magnetometer initial rate: %.2fHz", 1.0 / (double)mag_actual_time);
 		if (err < 0)
-			return err;
+		{
+			// continue without magnetometer instead of failing the whole sensor
+			LOG_ERR("Failed to initialize magnetometer: %d", err);
+			mag_available = false;
+			mag_manual = false;
+		}
+		else
+		{
+			LOG_INF("Magnetometer initial rate: %.2fHz", 1.0 / (double)mag_actual_time);
+			sensor_calibration_mag_runtime_init(mag_actual_time);
+		}
 // 0-1ms to setup mmc
 	}
 	LOG_INF("Initialized sensors");
@@ -746,6 +783,8 @@ int sensor_init(void)
 	else
 	{
 		sensor_fusion->init(gyro_actual_time, accel_actual_time, mag_actual_time);
+		if (mag_available && mag_enabled)
+			sensor_calibration_mag_runtime_apply_ref();
 	}
 
 	sensor_calibration_update_sensor_ids(sensor_imu_id);
@@ -769,6 +808,7 @@ int sensor_init(void)
 	gpio_pin_configure_dt(&int0, GPIO_INPUT | pull_flags);
 	uint32_t int_flags = ((pin_config & 0xF) == NRF_GPIO_PIN_SENSE_LOW ? GPIO_INT_EDGE_FALLING : 0) | ((pin_config & 0xF) == NRF_GPIO_PIN_SENSE_HIGH ? GPIO_INT_EDGE_RISING : 0);
 	gpio_pin_interrupt_configure_dt(&int0, int_flags);
+	sensor_int_active_level = (pin_config & 0xF) == NRF_GPIO_PIN_SENSE_LOW ? 0 : ((pin_config & 0xF) == NRF_GPIO_PIN_SENSE_HIGH ? 1 : -1);
 	gpio_init_callback(&sensor_cb_data, sensor_interrupt_handler, BIT(int0.pin));
 	gpio_add_callback(int0.port, &sensor_cb_data);
 #else
@@ -1147,19 +1187,36 @@ void sensor_loop(void)
 
 #if IMU_INT_EXISTS
 		sensor_data_time = 0; // reset data time
-		if (!main_wfi)
+		if (!main_wfi && main_ok && sensor_int_pending_count < SENSOR_INT_PENDING_MAX && sensor_interrupt_pending())
 		{
+			// interrupt is still asserted, loop immediately as there will be no edge to wait for
+			sensor_int_pending_count++;
+			LOG_DBG("Sensor interrupt still asserted after loop");
+			k_yield();
+		}
+		else if (!main_wfi)
+		{
+			sensor_int_pending_count = 0;
 			main_wfi = true; // TODO: this is terrible
 			k_msleep(sensor_update_time_ms + 10); // will be resumed by interrupt // TODO: dont use hard timeout
 			if (main_wfi) // timeout
 			{
-				LOG_WRN("Sensor interrupt timeout");
+				static int64_t last_timeout_log = 0;
+				static int timeouts = 0;
+				timeouts++;
+				if (k_uptime_get() - last_timeout_log >= 1000) // limit log
+				{
+					LOG_WRN("Sensor interrupt timeout (%d)", timeouts);
+					last_timeout_log = k_uptime_get();
+					timeouts = 0;
+				}
 				main_wfi = false;
 			}
 		}
 		else // if signal was sent during processing, loop immediately to catch up (I2C could cause this to happen constantly)
 		{
 			LOG_DBG("Sensor interrupt triggered during loop");
+			sensor_int_pending_count = 0;
 			k_yield();
 			main_wfi = false;
 		}
@@ -1215,5 +1272,9 @@ void main_imu_wakeup(void)
 void main_imu_restart(void)
 {
 	if (main_ok) // only restart fusion if initialized
+	{
 		sensor_fusion->init(gyro_actual_time, accel_actual_time, mag_actual_time);
+		if (mag_available && mag_enabled)
+			sensor_calibration_mag_runtime_apply_ref();
+	}
 }

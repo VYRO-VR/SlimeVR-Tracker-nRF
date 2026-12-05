@@ -94,6 +94,13 @@ typedef struct vqf_params_s
      * time constant.
      */
     bool magDistRejectionEnabled;
+    /**
+     * @brief Disables magnetometer-based heading correction while the magnetometer calibration is not trusted.
+     *
+     * If set to false, the magnetic field is still analyzed for disturbance detection, but the heading is not
+     * corrected (in the same way as for short disturbed phases). Default is true.
+     */
+    bool magCalibrationHealthy;
 
     /**
      * @brief Standard deviation of the initial bias estimation uncertainty (in degrees per second).
