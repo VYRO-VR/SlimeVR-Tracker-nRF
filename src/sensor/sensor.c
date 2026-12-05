@@ -567,6 +567,25 @@ static void sensor_interrupt_handler(const struct device *dev, struct gpio_callb
 
 static struct gpio_callback sensor_cb_data;
 
+#if IMU_INT_EXISTS
+#define SENSOR_INT_PENDING_MAX 2 // limit consecutive loops without waiting, in case interrupt is never deasserted
+
+static int sensor_int_active_level = -1; // level of interrupt pin while asserted
+static int sensor_int_pending_count = 0;
+
+/* The interrupt is edge triggered, if it is still asserted after reading the
+ * sensor then no new edge will be seen. This can happen with latched
+ * interrupts if one source is asserted again while another is still being
+ * cleared, e.g. FIFO threshold along with an external sensor read.
+ */
+static bool sensor_interrupt_pending(void)
+{
+	if (sensor_int_active_level < 0)
+		return false;
+	return gpio_pin_get_raw(int0.port, int0.pin) == sensor_int_active_level;
+}
+#endif
+
 enum sensor_sensor_mode {
 //	SENSOR_SENSOR_MODE_OFF,
 	SENSOR_SENSOR_MODE_LOW_NOISE,
@@ -772,6 +791,7 @@ int sensor_init(void)
 	gpio_pin_configure_dt(&int0, GPIO_INPUT | pull_flags);
 	uint32_t int_flags = ((pin_config & 0xF) == NRF_GPIO_PIN_SENSE_LOW ? GPIO_INT_EDGE_FALLING : 0) | ((pin_config & 0xF) == NRF_GPIO_PIN_SENSE_HIGH ? GPIO_INT_EDGE_RISING : 0);
 	gpio_pin_interrupt_configure_dt(&int0, int_flags);
+	sensor_int_active_level = (pin_config & 0xF) == NRF_GPIO_PIN_SENSE_LOW ? 0 : ((pin_config & 0xF) == NRF_GPIO_PIN_SENSE_HIGH ? 1 : -1);
 	gpio_init_callback(&sensor_cb_data, sensor_interrupt_handler, BIT(int0.pin));
 	gpio_add_callback(int0.port, &sensor_cb_data);
 #else
@@ -1150,8 +1170,16 @@ void sensor_loop(void)
 
 #if IMU_INT_EXISTS
 		sensor_data_time = 0; // reset data time
-		if (!main_wfi)
+		if (!main_wfi && main_ok && sensor_int_pending_count < SENSOR_INT_PENDING_MAX && sensor_interrupt_pending())
 		{
+			// interrupt is still asserted, loop immediately as there will be no edge to wait for
+			sensor_int_pending_count++;
+			LOG_DBG("Sensor interrupt still asserted after loop");
+			k_yield();
+		}
+		else if (!main_wfi)
+		{
+			sensor_int_pending_count = 0;
 			main_wfi = true; // TODO: this is terrible
 			k_msleep(sensor_update_time_ms + 10); // will be resumed by interrupt // TODO: dont use hard timeout
 			if (main_wfi) // timeout
@@ -1163,6 +1191,7 @@ void sensor_loop(void)
 		else // if signal was sent during processing, loop immediately to catch up (I2C could cause this to happen constantly)
 		{
 			LOG_DBG("Sensor interrupt triggered during loop");
+			sensor_int_pending_count = 0;
 			k_yield();
 			main_wfi = false;
 		}
