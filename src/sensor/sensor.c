@@ -115,6 +115,7 @@ static const sensor_fusion_t *sensor_fusion = &sensor_fusion_none;
 
 static int sensor_imu_id = -1;
 static int sensor_mag_id = -1;
+static int sensor_mag_init_err = 0;
 static const sensor_imu_t *sensor_imu = &sensor_imu_none;
 static const sensor_mag_t *sensor_mag = &sensor_mag_none;
 
@@ -727,12 +728,22 @@ int sensor_init(void)
 		sensor_imu->ext_setup(SENSOR_EXT_MODE_I2CM_PROXY, NULL, sensor_mag_dev.addr & 0x7F);
 #endif
 		err = sensor_mag->init(mag_initial_time, &mag_actual_time);
+		if (err < 0)
+		{
+			// retry once, magnetometer may still be starting after reset
+			k_msleep(10);
+			err = sensor_mag->init(mag_initial_time, &mag_actual_time);
+		}
+		sensor_mag_init_err = err;
 		mag_interval = mag_actual_time * 1000 - 2; // start attemping magnetometer reads before expected new sample, ask for each sample 2ms earlier
 		mag_manual = true;
 
 #if SENSOR_MAG_EXT_EXISTS
 		// try to switch to autonomous mode
-		if (sensor_imu->ext_setup(SENSOR_EXT_MODE_I2CM_AUTONOMOUS, sensor_mag, sensor_mag_dev.addr & 0x7F) == 0) {
+		if (err < 0) {
+			sensor_imu->ext_setup(SENSOR_EXT_MODE_OFF, NULL, 0); // magnetometer is not usable
+		}
+		else if (sensor_imu->ext_setup(SENSOR_EXT_MODE_I2CM_AUTONOMOUS, sensor_mag, sensor_mag_dev.addr & 0x7F) == 0) {
 			// switched to autonomous, no need to handle mag manually
 			mag_manual = false;
 		}
@@ -741,10 +752,18 @@ int sensor_init(void)
 #if SENSOR_MAG_SPI_EXISTS
 		LOG_INF("Requested SPI frequency: %.2fMHz", (double)sensor_mag_spi_dev.config.frequency / 1000000.0);
 #endif
-		LOG_INF("Magnetometer initial rate: %.2fHz", 1.0 / (double)mag_actual_time);
 		if (err < 0)
-			return err;
-		sensor_calibration_mag_runtime_init(mag_actual_time);
+		{
+			// continue without magnetometer instead of failing the whole sensor
+			LOG_ERR("Failed to initialize magnetometer: %d", err);
+			mag_available = false;
+			mag_manual = false;
+		}
+		else
+		{
+			LOG_INF("Magnetometer initial rate: %.2fHz", 1.0 / (double)mag_actual_time);
+			sensor_calibration_mag_runtime_init(mag_actual_time);
+		}
 // 0-1ms to setup mmc
 	}
 	LOG_INF("Initialized sensors");
@@ -1189,7 +1208,7 @@ void sensor_loop(void)
 				timeouts++;
 				if (k_uptime_get() - last_timeout_log >= 1000) // limit log
 				{
-					LOG_WRN("Sensor interrupt timeout (%d), pin: %d, active: %d, pending loops: %d, mag manual: %d", timeouts, gpio_pin_get_raw(int0.port, int0.pin), sensor_int_active_level, sensor_int_pending_count, mag_manual);
+					LOG_WRN("Sensor interrupt timeout (%d), pin: %d, active: %d, pending loops: %d, mag manual: %d, mag init: %d, ok: %d", timeouts, gpio_pin_get_raw(int0.port, int0.pin), sensor_int_active_level, sensor_int_pending_count, mag_manual, sensor_mag_init_err, main_ok);
 					last_timeout_log = k_uptime_get();
 					timeouts = 0;
 				}

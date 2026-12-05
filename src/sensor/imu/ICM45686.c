@@ -404,7 +404,7 @@ int icm45_ext_write(const uint8_t addr, const uint8_t *buf, uint32_t num_bytes)
 	err |= icm45_bank_read_byte(ICM45686_IPREG_TOP1, ICM45686_I2CM_EXT_DEV_STATUS, &dev_status);
 
 	if (dev_status & 0x01) {
-		// Maybe log the nack?
+		LOG_ERR("I2CM write to 0x%02X not acknowledged", addr);
 		return -1;
 	}
 
@@ -456,6 +456,9 @@ int icm45_ext_write_read(const uint8_t addr, const uint8_t *write_buf, size_t nu
 int icm45_ext_setup(sensor_ext_mode_t mode, const sensor_mag_t *mag, uint8_t mag_addr) {
 	int err = 0;
 	ext_mag = NULL; // only autonomous mode will set this
+	// device profile is lost if the IMU was reset, make sure it is written again
+	ext_addr = 0xFF;
+	ext_reg = 0xFF;
 
 	switch (mode) {
 		case SENSOR_EXT_MODE_OFF:
