@@ -280,6 +280,22 @@ config SENSOR_USE_MAG
     help
         Use magnetometer if it is present.
 
+config SENSOR_USE_MAG_RUNTIME_CALIBRATION
+    bool "Magnetometer runtime calibration"
+    default y
+    depends on SENSOR_USE_MAG
+    help
+        Calibrate the magnetometer continuously in the background during normal use.
+        The magnetometer is only used for fusion while the calibration is healthy.
+        Replaces the manual calibration procedure. Requires VQF fusion.
+
+config SENSOR_MAG_ODR
+    int "Magnetometer output data rate (Hz)"
+    default 100 if SENSOR_USE_MAG_RUNTIME_CALIBRATION
+    default 10
+    help
+        Requested magnetometer output data rate. Actual rate will be the nearest supported rate.
+
 config USE_SENSOR_CLOCK
     bool "Use external IMU clock"
     default y

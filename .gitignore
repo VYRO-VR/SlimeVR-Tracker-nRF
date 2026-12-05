@@ -7,3 +7,6 @@
 
 # version
 VERSION
+
+# tests
+/tests/magcal/test_magcal

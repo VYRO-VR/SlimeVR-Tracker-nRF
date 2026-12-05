@@ -689,7 +689,7 @@ int sensor_init(void)
 	// setup sensor, set ODR
 	float accel_initial_time = 1.0 / CONFIG_2_SETTINGS_READ(CONFIG_2_SENSOR_ACCEL_ODR);
 	float gyro_initial_time = 1.0 / CONFIG_2_SETTINGS_READ(CONFIG_2_SENSOR_GYRO_ODR);
-	float mag_initial_time = 0.1; // configure with 10Hz ODR
+	float mag_initial_time = 1.0f / CONFIG_SENSOR_MAG_ODR;
 	err = sensor_imu->init(clock_actual_rate, accel_initial_time, gyro_initial_time, &accel_actual_time, &gyro_actual_time);
 	sensor_actual_time = MIN(accel_actual_time, gyro_actual_time);
 #if SENSOR_IMU_SPI_EXISTS
@@ -725,6 +725,7 @@ int sensor_init(void)
 		LOG_INF("Magnetometer initial rate: %.2fHz", 1.0 / (double)mag_actual_time);
 		if (err < 0)
 			return err;
+		sensor_calibration_mag_runtime_init(mag_actual_time);
 // 0-1ms to setup mmc
 	}
 	LOG_INF("Initialized sensors");
@@ -746,6 +747,8 @@ int sensor_init(void)
 	else
 	{
 		sensor_fusion->init(gyro_actual_time, accel_actual_time, mag_actual_time);
+		if (mag_available && mag_enabled)
+			sensor_calibration_mag_runtime_apply_ref();
 	}
 
 	sensor_calibration_update_sensor_ids(sensor_imu_id);
@@ -1215,5 +1218,9 @@ void main_imu_wakeup(void)
 void main_imu_restart(void)
 {
 	if (main_ok) // only restart fusion if initialized
+	{
 		sensor_fusion->init(gyro_actual_time, accel_actual_time, mag_actual_time);
+		if (mag_available && mag_enabled)
+			sensor_calibration_mag_runtime_apply_ref();
+	}
 }

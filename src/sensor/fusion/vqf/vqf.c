@@ -41,6 +41,8 @@ static vqf_coeffs_t coeffs;
 
 static float last_a[3] = {0};
 
+static bool mag_calibration_healthy = !IS_ENABLED(CONFIG_SENSOR_USE_MAG_RUNTIME_CALIBRATION);
+
 void vqf_update_sensor_ids(int imu)
 {
 	imu_id = imu;
@@ -64,6 +66,17 @@ static void set_params()
 	params.restThAcc = 1.418598;
 	params.restThGyr = 1.399189;
 	params.tauAcc = 4.337983;
+#if CONFIG_SENSOR_USE_MAG_RUNTIME_CALIBRATION
+	// trust gyro more than mag, and do not correct heading at all while mag is disturbed
+	params.tauMag = 15.0f;
+	params.magCurrentTau = 0.2f;
+	params.magRefTau = 10.0f;
+	params.magDipTh = 5.0f;
+	params.magNewTime = 15.0f;
+	params.magNewMinGyr = 10.0f;
+	params.magRejectionFactor = 1000.0f;
+#endif
+	params.magCalibrationHealthy = mag_calibration_healthy;
 }
 
 void vqf_init(float g_time, float a_time, float m_time)
@@ -155,6 +168,28 @@ void vqf_get_lin_a(float *lin_a)
 void vqf_get_quat(float *q)
 {
 	getQuat9D(&state, q);
+}
+
+void vqf_set_mag_calibration_healthy(bool healthy)
+{
+	mag_calibration_healthy = healthy;
+	params.magCalibrationHealthy = healthy;
+}
+
+bool vqf_get_mag_dist_detected(void)
+{
+	return getMagDistDetected(&state);
+}
+
+void vqf_get_mag_ref(float *norm, float *dip)
+{
+	*norm = getMagRefNorm(&state);
+	*dip = getMagRefDip(&state);
+}
+
+void vqf_set_mag_ref(float norm, float dip)
+{
+	setMagRef(&state, norm, dip);
 }
 
 bool vqf_get_rest_detected(void)

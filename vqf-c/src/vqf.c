@@ -47,6 +47,7 @@ void init_params(vqf_params_t *const params)
     params->motionBiasEstEnabled = true;
     params->restBiasEstEnabled = true;
     params->magDistRejectionEnabled = true;
+    params->magCalibrationHealthy = true;
     params->biasSigmaInit = 0.5f;
     params->biasForgettingTime = 100.0f;
     params->biasClip = 2.0f;
@@ -692,6 +693,11 @@ void updateMag(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_
         } else {
             state->magRejectT = vqf_max(state->magRejectT - params->magRejectionFactor*coeffs->magTs, (vqf_real_t)(0.0));
         }
+    }
+
+    // no heading correction while the magnetometer calibration is not trusted
+    if (!params->magCalibrationHealthy) {
+        k = 0;
     }
 
     // ensure fast initial convergence

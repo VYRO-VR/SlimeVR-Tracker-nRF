@@ -28,6 +28,8 @@
 
 #include "sensors_enum.h"
 #include "magneto/magneto1_4.h"
+#include "magcal/magcal.h"
+#include "fusion/vqf/vqf.h"
 #include "imu/BMI270.h"
 
 #include "calibration.h"
@@ -43,6 +45,27 @@ static float magBAinv[4][3];
 static uint8_t magneto_progress;
 static uint8_t last_magneto_progress;
 static int64_t magneto_progress_time;
+
+#define MAG_RUNTIME IS_ENABLED(CONFIG_SENSOR_USE_MAG_RUNTIME_CALIBRATION)
+
+#define GAUSS_TO_UT 100.0f
+
+// magBias is repurposed to store runtime calibration data
+#define MAG_RUNTIME_RADIUS 0 // field radius (uT)
+#define MAG_RUNTIME_REF_NORM 1 // fusion magnetic field reference norm (G)
+#define MAG_RUNTIME_REF_DIP 2 // fusion magnetic field reference dip (rad)
+
+#define MAG_RUNTIME_SAVE_INTERVAL_MS (60 * 1000) // limit writes to flash
+#define MAG_RUNTIME_REF_NORM_THRESHOLD 0.02f // 2uT
+#define MAG_RUNTIME_REF_DIP_THRESHOLD 0.05f // ~3deg
+
+static bool mag_runtime_init;
+static float mag_runtime_time;
+static bool mag_runtime_save_pending;
+static uint32_t mag_runtime_saved_revision;
+static int64_t mag_runtime_save_time;
+static float mag_runtime_pending_BAinv[4][3];
+static float mag_runtime_pending_data[3];
 
 static double ata[100]; // init calibration
 static double norm_sum;
@@ -68,6 +91,8 @@ static int sensor_wait_mag(float m[3], k_timeout_t timeout);
 static void sensor_calibrate_imu(void);
 static void sensor_calibrate_6_side(void);
 static int sensor_calibrate_mag(void);
+static void sensor_calibration_mag_runtime_process(float m[3]);
+static void sensor_calibration_mag_runtime_save(void);
 
 // helpers
 static bool wait_for_motion(bool motion, int samples);
@@ -109,7 +134,114 @@ void sensor_calibration_process_mag(float m[3])
 //	for (int i = 0; i < 3; i++)
 //		m[i] -= magBias[i];
 	sensor_sample_mag(m);
-	apply_BAinv(m, magBAinv);
+	if (MAG_RUNTIME)
+		sensor_calibration_mag_runtime_process(m);
+	else
+		apply_BAinv(m, magBAinv);
+}
+
+void sensor_calibration_mag_runtime_init(float mag_time)
+{
+	if (!MAG_RUNTIME)
+		return;
+	mag_runtime_time = mag_time;
+	magcal_init(mag_time > 0 ? 1.0f / mag_time : 0, k_uptime_get());
+	// offset is stored in gauss in the first row of the matrix
+	float bias[3];
+	for (int i = 0; i < 3; i++)
+		bias[i] = magBAinv[0][i] * GAUSS_TO_UT;
+	magcal_set_calibration(bias, magBias[MAG_RUNTIME_RADIUS]); // no calibration if radius was never stored
+	mag_runtime_saved_revision = magcal_get_revision();
+	mag_runtime_save_time = k_uptime_get();
+	mag_runtime_save_pending = false;
+	vqf_set_mag_calibration_healthy(false);
+	mag_runtime_init = true;
+	sensor_calibration_mag_runtime_print();
+}
+
+void sensor_calibration_mag_runtime_apply_ref(void)
+{
+	if (!MAG_RUNTIME)
+		return;
+	struct magcal_calibration cal;
+	if (magcal_get_calibration(&cal) && magBias[MAG_RUNTIME_REF_NORM] > 0)
+		vqf_set_mag_ref(magBias[MAG_RUNTIME_REF_NORM], magBias[MAG_RUNTIME_REF_DIP]);
+}
+
+void sensor_calibration_mag_runtime_print(void)
+{
+	if (!MAG_RUNTIME || !mag_runtime_init)
+		return;
+	struct magcal_status status;
+	magcal_get_status(&status);
+	if (status.has_calibration)
+		LOG_INF("Magnetometer hard iron offset: %.2f %.2f %.2f uT, radius: %.2f uT", (double)status.best.bias[0], (double)status.best.bias[1], (double)status.best.bias[2], (double)status.best.radius);
+	else
+		LOG_INF("Magnetometer is not calibrated, will calibrate during use");
+	LOG_INF("Magnetometer calibration health: %.2f (%s), candidate: %.2f", (double)status.active_health, status.healthy ? "in use" : "not in use", (double)status.candidate_health);
+	LOG_INF("Magnetometer calibration points: %d/%d, improved: %d%s%s", status.points, MAGCAL_SAMPLES, status.improvements, status.collecting ? "" : ", waiting to collect", status.hardened ? ", hardened" : "");
+	float norm, dip;
+	vqf_get_mag_ref(&norm, &dip);
+	LOG_INF("Magnetic field reference: %.2f uT, dip: %.1f deg, %s", (double)(norm * GAUSS_TO_UT), (double)(dip * 180.0f / (float)M_PI), vqf_get_mag_dist_detected() ? "disturbed" : "undisturbed");
+}
+
+static void sensor_calibration_mag_runtime_process(float m[3])
+{
+	if (!mag_runtime_init)
+		return;
+	bool disturbed = vqf_get_mag_dist_detected();
+	int64_t now = k_uptime_get();
+
+	float m_ut[3];
+	for (int i = 0; i < 3; i++)
+		m_ut[i] = m[i] * GAUSS_TO_UT;
+	magcal_process(m_ut, now, disturbed);
+	for (int i = 0; i < 3; i++)
+		m[i] = m_ut[i] / GAUSS_TO_UT;
+
+	bool healthy = magcal_is_healthy();
+	vqf_set_mag_calibration_healthy(healthy);
+
+	// store calibration and magnetic field reference, only while both are trusted
+	if (!healthy || mag_runtime_save_pending || now - mag_runtime_save_time < MAG_RUNTIME_SAVE_INTERVAL_MS)
+		return;
+	float norm = magBias[MAG_RUNTIME_REF_NORM], dip = magBias[MAG_RUNTIME_REF_DIP];
+	bool ref_changed = false;
+	if (magcal_fusion_ready() && !disturbed)
+	{
+		vqf_get_mag_ref(&norm, &dip);
+		ref_changed = fabsf(norm - magBias[MAG_RUNTIME_REF_NORM]) > MAG_RUNTIME_REF_NORM_THRESHOLD || fabsf(dip - magBias[MAG_RUNTIME_REF_DIP]) > MAG_RUNTIME_REF_DIP_THRESHOLD;
+	}
+	uint32_t revision = magcal_get_revision();
+	if (revision == mag_runtime_saved_revision && !ref_changed)
+		return;
+
+	struct magcal_calibration cal;
+	if (!magcal_get_calibration(&cal))
+		return;
+	memset(mag_runtime_pending_BAinv, 0, sizeof(mag_runtime_pending_BAinv));
+	for (int i = 0; i < 3; i++)
+	{
+		mag_runtime_pending_BAinv[0][i] = cal.bias[i] / GAUSS_TO_UT;
+		mag_runtime_pending_BAinv[i + 1][i] = 1; // no soft iron correction
+	}
+	mag_runtime_pending_data[MAG_RUNTIME_RADIUS] = cal.radius;
+	mag_runtime_pending_data[MAG_RUNTIME_REF_NORM] = norm;
+	mag_runtime_pending_data[MAG_RUNTIME_REF_DIP] = dip;
+	mag_runtime_saved_revision = revision;
+	mag_runtime_save_time = now;
+	mag_runtime_save_pending = true;
+	k_thread_resume(calibration_thread_id); // write from calibration thread
+}
+
+static void sensor_calibration_mag_runtime_save(void)
+{
+	LOG_INF("Storing magnetometer calibration");
+	memcpy(magBAinv, mag_runtime_pending_BAinv, sizeof(magBAinv));
+	memcpy(magBias, mag_runtime_pending_data, sizeof(magBias));
+	sys_write(MAIN_MAG_BIAS_ID, retained->magBAinv, magBAinv, sizeof(magBAinv));
+	sys_write(MAIN_MAG_RUNTIME_ID, retained->magBias, magBias, sizeof(magBias));
+	mag_runtime_save_pending = false;
 }
 
 void sensor_calibration_update_sensor_ids(int imu)
@@ -179,7 +311,8 @@ int sensor_calibration_validate_mag(float m_inv[][3], bool write)
 		diagonal[i] = m_inv[i + 1][i];
 	float magnitude = v_avg(diagonal);
 	float average[3] = {magnitude, magnitude, magnitude};
-	if (!v_epsilon(m_inv[0], zero, 1) || !v_epsilon(diagonal, average, MAX(magnitude * 0.2f, 0.1f))) // check offset is <1 unit and diagonals are within 20%
+	float max_offset = MAG_RUNTIME ? 8 : 1; // hard iron offset found at runtime may be anywhere in sensor range
+	if (!v_epsilon(m_inv[0], zero, max_offset) || !v_epsilon(diagonal, average, MAX(magnitude * 0.2f, 0.1f))) // check offset is <1 unit and diagonals are within 20%
 	{
 		sensor_calibration_clear_mag(m_inv, write);
 		LOG_WRN("Invalidated calibration");
@@ -231,6 +364,19 @@ void sensor_calibration_clear_mag(float m_inv[][3], bool write)
 		LOG_INF("Clearing stored calibration data");
 		sys_write(MAIN_MAG_BIAS_ID, retained->magBAinv, m_inv, sizeof(magBAinv));
 	}
+	if (MAG_RUNTIME && m_inv == magBAinv) // restart runtime calibration
+	{
+		mag_runtime_save_pending = false;
+		memset(magBias, 0, sizeof(magBias));
+		if (write)
+			sys_write(MAIN_MAG_RUNTIME_ID, retained->magBias, magBias, sizeof(magBias));
+		if (mag_runtime_init)
+		{
+			mag_runtime_init = false; // sensor thread may be using calibration
+			k_msleep(20);
+			sensor_calibration_mag_runtime_init(mag_runtime_time);
+		}
+	}
 }
 
 void sensor_request_calibration(void)
@@ -247,6 +393,8 @@ void sensor_request_calibration_6_side(void)
 
 void sensor_request_calibration_mag(void)
 {
+	if (MAG_RUNTIME)
+		return; // calibrated in background
 	magneto_progress |= 1 << 7;
 	if (magneto_progress == 0b10111111)
 		magneto_progress |= 1 << 6;
@@ -827,6 +975,8 @@ static void calibration_thread(void)
 			set_status(SYS_STATUS_CALIBRATION_RUNNING, false);
 			break;
 		default:
+			if (mag_runtime_save_pending)
+				sensor_calibration_mag_runtime_save();
 			if (magneto_progress & 0b10000000)
 				requested = sensor_calibrate_mag();
 			break;

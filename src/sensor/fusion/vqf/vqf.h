@@ -42,6 +42,12 @@ void vqf_set_gyro_bias(float *g_off);
 void vqf_get_lin_a(float *lin_a);
 void vqf_get_quat(float *q);
 
+// magnetometer runtime calibration
+void vqf_set_mag_calibration_healthy(bool healthy);
+bool vqf_get_mag_dist_detected(void);
+void vqf_get_mag_ref(float *norm, float *dip);
+void vqf_set_mag_ref(float norm, float dip);
+
 bool vqf_get_rest_detected(void);
 void vqf_get_relative_rest_deviations(float *out);
 

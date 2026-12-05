@@ -57,7 +57,7 @@ struct retained_data {
 
 	float accelBias[3];
 	float gyroBias[3];
-	float magBias[3];
+	float magBias[3]; // runtime calibration: field radius (uT), fusion mag reference norm (G), dip (rad)
 	float magBAinv[4][3];
 	float accBAinv[4][3];
 
