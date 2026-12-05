@@ -534,6 +534,28 @@ uint16_t icm45_data_read(uint8_t *data, uint16_t len)
 
 	if (ext_mag)
 	{
+		// TODO: temporary, debugging interrupt timeouts
+		static int64_t last_status_log = 0;
+		static uint32_t reads = 0, fifo_reads = 0, mag_reads = 0;
+		reads++;
+		if (int1_status[0] & INT1_STATUS_FIFO_THS)
+			fifo_reads++;
+		if (int1_status[1] & INT1_STATUS_I2CM_DONE)
+			mag_reads++;
+		if (k_uptime_get() - last_status_log >= 1000)
+		{
+			uint8_t cfg[3] = {0};
+			uint8_t i2cm_status = 0;
+			uint8_t count[2] = {0};
+			ssi_burst_read(SENSOR_INTERFACE_DEV_IMU, ICM45686_INT1_CONFIG0, cfg, 3);
+			icm45_bank_read_byte(ICM45686_IPREG_TOP1, ICM45686_I2CM_STATUS, &i2cm_status);
+			ssi_burst_read(SENSOR_INTERFACE_DEV_IMU, ICM45686_FIFO_COUNT_0, count, 2);
+			LOG_INF("INT1 status: %02X %02X, config: %02X %02X %02X, I2CM status: %02X, FIFO count: %u", int1_status[0], int1_status[1], cfg[0], cfg[1], cfg[2], i2cm_status, (uint16_t)(count[0] << 8 | count[1]));
+			LOG_INF("Reads: %u, with FIFO: %u, with mag: %u", reads, fifo_reads, mag_reads);
+			last_status_log = k_uptime_get();
+			reads = fifo_reads = mag_reads = 0;
+		}
+
 		// we have aux mag working in autonomous mode
 		if (int1_status[1] & INT1_STATUS_I2CM_DONE)
 		{

@@ -1184,7 +1184,15 @@ void sensor_loop(void)
 			k_msleep(sensor_update_time_ms + 10); // will be resumed by interrupt // TODO: dont use hard timeout
 			if (main_wfi) // timeout
 			{
-				LOG_WRN("Sensor interrupt timeout");
+				static int64_t last_timeout_log = 0;
+				static int timeouts = 0;
+				timeouts++;
+				if (k_uptime_get() - last_timeout_log >= 1000) // limit log
+				{
+					LOG_WRN("Sensor interrupt timeout (%d), pin: %d, active: %d, pending loops: %d, mag manual: %d", timeouts, gpio_pin_get_raw(int0.port, int0.pin), sensor_int_active_level, sensor_int_pending_count, mag_manual);
+					last_timeout_log = k_uptime_get();
+					timeouts = 0;
+				}
 				main_wfi = false;
 			}
 		}
